@@ -94,6 +94,21 @@ Bluetooth.mtk_device_models = {
     ["Kobo_spaColour"] = "Clara Colour", -- MTK
 }
 
+-- Tolino Vision Color has the Kobo_monza MTK hardware platform, but Tolino
+-- firmware exposes standard BlueZ instead of com.kobo.mtk.bluedroid.
+Bluetooth.tolino_vision_color = {
+    device = "monza",
+    branding = "tolino",
+    name = "Tolino Vision Color",
+    bluetoothd = "/usr/libexec/bluetooth/bluetoothd",
+    input_wait_attempts = 10,
+    input_wait_interval = 1,
+    event_mappings = {
+        [103] = "BTLeft",  -- tolino flip: previous page
+        [108] = "BTRight", -- tolino flip: next page
+    },
+}
+
 -- MTK D-Bus commands for Bluetooth control
 Bluetooth.mtk_dbus = {
     -- Service destination (NOT org.bluez!)
@@ -324,21 +339,108 @@ function Bluetooth:stopLiveCapture()
     self:popup(table.concat(lines, "\n"), 25)
 end
 
+function Bluetooth:getTolinoHardwareInfo()
+    if self._tolino_hardware_info then
+        return self._tolino_hardware_info
+    end
+    local info = { device = nil, branding = nil, raw = "" }
+    local output = self:executeCommand("hwdetect.sh 2>/dev/null; hwdetect vars 2>/dev/null") or ""
+    info.raw = output
+    info.device = output:match("DEVICE=([^%s]+)")
+    info.branding = output:match("BRANDING=([^%s]+)")
+    self._tolino_hardware_info = info
+    return info
+end
+
+function Bluetooth:isTolinoVisionColor()
+    if self._is_tolino_vision_color ~= nil then
+        return self._is_tolino_vision_color
+    end
+    local info = self:getTolinoHardwareInfo()
+    self._is_tolino_vision_color = info.device == self.tolino_vision_color.device
+        and info.branding == self.tolino_vision_color.branding
+    return self._is_tolino_vision_color
+end
+
 function Bluetooth:isBluetoothOn()
-    -- Check device type and use appropriate method
+    if self:isTolinoVisionColor() then
+        local result = self:executeCommand("hciconfig hci0 2>&1")
+        self.is_bluetooth_on = result and result:match("UP RUNNING") ~= nil or false
+        return self.is_bluetooth_on
+    end
     if self:isMTKDevice() then
         return self:isMTKBluetoothOn()
     end
-    
-    -- i.MX6 devices: check if Bluetooth is running by querying hci0 interface
     local result = self:executeCommand("hciconfig hci0 2>&1")
-    if result and result:match("UP RUNNING") then
-        self.is_bluetooth_on = true
-        return true
-    else
-        self.is_bluetooth_on = false
-        return false
+    self.is_bluetooth_on = result and result:match("UP RUNNING") ~= nil or false
+    return self.is_bluetooth_on
+end
+
+function Bluetooth:ensureTolinoConfiguration()
+    if not self:isTolinoVisionColor() then return end
+    self:enableHasKeys()
+    if not self:hasKeysPatchExists() then self:writeHasKeysPatch() end
+
+    local mappings = self:getCurrentEventMap()
+    local changed = false
+    for code, event_name in pairs(self.tolino_vision_color.event_mappings) do
+        if mappings[code] == nil then
+            mappings[code] = event_name
+            changed = true
+        end
     end
+    if changed then
+        self:writeCustomEventMap(mappings)
+    else
+        local event_map = Device.input and Device.input.event_map
+        if event_map then
+            for code, event_name in pairs(self.tolino_vision_color.event_mappings) do
+                event_map[code] = mappings[code] or event_name
+            end
+        end
+    end
+end
+
+function Bluetooth:waitForTolinoInputDevice(on_ready)
+    local attempts = 0
+    local config = self.tolino_vision_color
+    local function try_open()
+        attempts = attempts + 1
+        local devices = self:detectMTKBluetoothInputDevices()
+        local selected = nil
+        local _, saved_name = self:getSavedDeviceMAC()
+        if saved_name then
+            for _, dev in ipairs(devices) do
+                if dev.name and dev.name:lower() == saved_name:lower() then
+                    selected = dev
+                    break
+                end
+            end
+        end
+        if not selected then
+            for _, dev in ipairs(devices) do
+                if not selected or dev.event_num > selected.event_num then selected = dev end
+            end
+        end
+        if selected then
+            local path = selected.path
+            pcall(function() Device.input:close(path) end)
+            if pcall(function() Device.input:open(path) end) then
+                self.input_device_path = path
+                self.input_path_is_known = true
+                self.input_path_method = "tolino_uhid"
+                self.input_path_extra = selected.name
+                if on_ready then on_ready(path) end
+                return
+            end
+        end
+        if attempts < config.input_wait_attempts then
+            UIManager:scheduleIn(config.input_wait_interval, try_open)
+        else
+            self:popup(_("Bluetooth is on, but no Bluetooth HID input device was found."), 5)
+        end
+    end
+    UIManager:scheduleIn(config.input_wait_interval, try_open)
 end
 
 --[[
@@ -348,6 +450,7 @@ which use D-Bus (com.kobo.mtk.bluedroid) instead of bluetoothctl
 --]]
 
 function Bluetooth:isMTKDevice()
+    if self:isTolinoVisionColor() then return false end
     -- Check if we're on an MTK-based Kobo device
     -- First try Device:isMTK() if available
     if Device.isMTK and Device:isMTK() then
@@ -1501,6 +1604,7 @@ end
 function Bluetooth:init()
     -- Apply any saved auto-corrections first (before other init)
     self:applyStartupFixes()
+    self:ensureTolinoConfiguration()
     
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
@@ -1532,7 +1636,7 @@ function Bluetooth:addToMainMenu(menu_items)
             {
                 text = _("Bluetooth on"),
                 callback = function()
-                    if not self:isWifiEnabled() then
+                    if not self:isTolinoVisionColor() and not self:isWifiEnabled() then
                         self:popup("Please turn on Wi-Fi to continue.")
                     else
                         self:onBluetoothOn()
@@ -2471,6 +2575,14 @@ end
 
 function Bluetooth:checkDeviceType()
     local info = self:getDeviceInfo()
+    if self:isTolinoVisionColor() then
+        local hw = self:getTolinoHardwareInfo()
+        info.device_type = "Tolino MTK / BlueZ"
+        info.isTolino = true
+        info.device = hw.device
+        info.branding = hw.branding
+        return true, self.tolino_vision_color.name, info
+    end
     
     -- Check if device is a Kobo
     if not info.isKobo then
@@ -2571,8 +2683,8 @@ function Bluetooth:getInputDevicePath()
     -- Priority for MTK: 1) uhid detection, 2) Name match, 3) Known model, 4) Highest event
     -- Priority for i.MX6: 1) BT name match, 2) Known model, 3) Highest event, 4) Default
     
-    -- On MTK devices, try uhid detection first (most reliable)
-    if self:isMTKDevice() then
+    -- MTK and Tolino Vision Color: detect Bluetooth HID through uhid.
+    if self:isMTKDevice() or self:isTolinoVisionColor() then
         local bt_devices = self:detectMTKBluetoothInputDevices()
         if #bt_devices > 0 then
             -- If only one device, use it directly
@@ -3778,6 +3890,16 @@ function Bluetooth:executeCommand(cmd)
 end
 
 function Bluetooth:turnOnBluetoothCommands()
+    if self:isTolinoVisionColor() then
+        local running = self:executeCommand("pidof bluetoothd 2>/dev/null")
+        if not running or running:match("^%s*$") then
+            os.execute(self.tolino_vision_color.bluetoothd .. " >/dev/null 2>&1 &")
+        end
+        self:executeCommand("sleep 1; hciconfig hci0 up")
+        return self:isBluetoothOn() and "Tolino Bluetooth enabled via BlueZ"
+            or "Failed to enable Tolino Bluetooth via BlueZ"
+    end
+
     -- Check if we're on an MTK device - use D-Bus instead of hciattach
     if self:isMTKDevice() then
         local success, msg = self:turnOnMTKBluetooth()
@@ -3820,33 +3942,32 @@ function Bluetooth:turnOnBluetoothCommands()
 end
 
 function Bluetooth:onBluetoothOn()
-    local bt_config, detection_type, detection_info = self:getBluetoothConfig()
+    local _, detection_type, detection_info = self:getBluetoothConfig()
     local result = self:turnOnBluetoothCommands()
-
-    -- Check if hci0 is up as success indicator (also updates cache)
     if self:isBluetoothOn() then
         local config_note = ""
-        if detection_type == "binary_detected" then
+        if self:isTolinoVisionColor() then
+            config_note = _("\n(Tolino Vision Color / BlueZ)")
+        elseif detection_type == "binary_detected" then
             config_note = _("\n(Auto-detected: ") .. (detection_info or "unknown") .. ")"
         elseif detection_type == "default" then
             config_note = _("\n(Using default config)")
         end
         self:popup(_("Bluetooth turned on.") .. config_note)
-    else
-        -- Truncate long results to avoid huge popups
-        local short_result = result or ""
-        if #short_result > 500 then
-            short_result = short_result:sub(1, 500) .. "\n...(truncated)"
+        if self:isTolinoVisionColor() then
+            self:waitForTolinoInputDevice(function(path)
+                self:popup(_("Bluetooth input ready: ") .. path, 2)
+            end)
         end
-        -- Provide helpful troubleshooting info
+    else
+        local short_result = result or ""
+        if #short_result > 500 then short_result = short_result:sub(1, 500) .. "\n...(truncated)" end
         local msg = _("Bluetooth may not have started correctly.\n\n")
-        msg = msg .. _("Check Diagnostics for more info.\n\n")
-        if detection_type == "default" then
+            .. _("Check Diagnostics for more info.\n\n")
+        if detection_type == "default" and not self:isTolinoVisionColor() then
             msg = msg .. _("Note: Using default config. Your device may need different drivers.\n\n")
         end
-        if short_result ~= "" then
-            msg = msg .. _("Details:\n") .. short_result
-        end
+        if short_result ~= "" then msg = msg .. _("Details:\n") .. short_result end
         self:popup(msg, 10)
     end
 end
@@ -3857,6 +3978,20 @@ function Bluetooth:onBluetoothOff()
 end
 
 function Bluetooth:turnOffBluetooth()
+    if self:isTolinoVisionColor() then
+        if self._watching then
+            self._watching = false
+            if self._poll then UIManager:unschedule(self._poll) end
+        end
+        if self.input_device_path then
+            pcall(function() Device.input:close(self.input_device_path) end)
+        end
+        -- Stopping bluetoothd drops hci0 to DOWN and releases the USB filesystem.
+        self:executeCommand("pkill bluetoothd")
+        self.is_bluetooth_on = false
+        return
+    end
+
     -- Check if we're on an MTK device - use D-Bus instead
     if self:isMTKDevice() then
         self:turnOffMTKBluetooth()
